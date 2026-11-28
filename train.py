@@ -7,6 +7,7 @@ date: 01/08/19
 """
 
 # --- Imports --- #
+import os
 import time
 import torch
 import argparse
@@ -17,8 +18,12 @@ from torch.utils.data import DataLoader
 from train_data import TrainData
 from val_data import ValData
 from model import GridDehazeNet
-from utils import to_psnr, print_log, validation, adjust_learning_rate
+from utils import to_psnr, print_log, validation, adjust_learning_rate, load_weights
 from torchvision.models import vgg16
+try:
+    from torchvision.models import VGG16_Weights
+except ImportError:
+    VGG16_Weights = None
 from perceptual import LossNetwork
 plt.switch_backend('agg')
 
@@ -34,7 +39,9 @@ parser.add_argument('-num_dense_layer', help='Set the number of dense layer in R
 parser.add_argument('-growth_rate', help='Set the growth rate in RDB', default=16, type=int)
 parser.add_argument('-lambda_loss', help='Set the lambda in loss function', default=0.04, type=float)
 parser.add_argument('-val_batch_size', help='Set the validation/test batch size', default=1, type=int)
-parser.add_argument('-category', help='Set image category (indoor or outdoor?)', default='indoor', type=str)
+parser.add_argument('-category', help='Set image category (indoor, outdoor, or nh_haze)', default='indoor', type=str)
+parser.add_argument('-num_epochs', help='Override number of training epochs', default=None, type=int)
+parser.add_argument('-weights', help='Optional path to pretrained weights', default=None, type=str)
 args = parser.parse_args()
 
 learning_rate = args.learning_rate
@@ -62,13 +69,21 @@ elif category == 'outdoor':
     num_epochs = 10
     train_data_dir = './data/train/outdoor/'
     val_data_dir = './data/test/SOTS/outdoor/'
+elif category == 'nh_haze':
+    num_epochs = 100
+    train_data_dir = './data/train/nh_haze/'
+    val_data_dir = './data/test/nh_haze/'
 else:
-    raise Exception('Wrong image category. Set it to indoor or outdoor for RESIDE dateset.')
+    raise Exception('Wrong image category. Set it to indoor, outdoor, or nh_haze.')
+
+if args.num_epochs is not None:
+    num_epochs = args.num_epochs
 
 
-# --- Gpu device --- #
+# --- Gpu/Cpu device --- #
 device_ids = [Id for Id in range(torch.cuda.device_count())]
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+print('Using device: {}'.format(device))
 
 
 # --- Define the network --- #
@@ -79,13 +94,17 @@ net = GridDehazeNet(height=network_height, width=network_width, num_dense_layer=
 optimizer = torch.optim.Adam(net.parameters(), lr=learning_rate)
 
 
-# --- Multi-GPU --- #
+# --- Multi-GPU / CPU --- #
 net = net.to(device)
-net = nn.DataParallel(net, device_ids=device_ids)
+if torch.cuda.is_available() and len(device_ids) > 1:
+    net = nn.DataParallel(net, device_ids=device_ids)
 
 
 # --- Define the perceptual loss network --- #
-vgg_model = vgg16(pretrained=True).features[:16]
+if VGG16_Weights is not None:
+    vgg_model = vgg16(weights=VGG16_Weights.DEFAULT).features[:16]
+else:
+    vgg_model = vgg16(pretrained=True).features[:16]
 vgg_model = vgg_model.to(device)
 for param in vgg_model.parameters():
     param.requires_grad = False
@@ -95,10 +114,24 @@ loss_network.eval()
 
 
 # --- Load the network weight --- #
-try:
-    net.load_state_dict(torch.load('{}_haze_best_{}_{}'.format(category, network_height, network_width)))
-    print('--- weight loaded ---')
-except:
+weight_candidates = []
+if args.weights:
+    weight_candidates.append(args.weights)
+else:
+    weight_candidates.append('{}_haze_best_{}_{}'.format(category, network_height, network_width))
+    if category == 'nh_haze':
+        weight_candidates.append('outdoor_haze_best_{}_{}'.format(network_height, network_width))
+
+loaded_weight = None
+for weight_path in weight_candidates:
+    if os.path.exists(weight_path):
+        load_weights(net, weight_path, device)
+        loaded_weight = weight_path
+        break
+
+if loaded_weight:
+    print('--- weight loaded: {} ---'.format(loaded_weight))
+else:
     print('--- no weight loaded ---')
 
 
@@ -108,8 +141,8 @@ print("Total_params: {}".format(pytorch_total_params))
 
 
 # --- Load training data and validation/test data --- #
-train_data_loader = DataLoader(TrainData(crop_size, train_data_dir), batch_size=train_batch_size, shuffle=True, num_workers=24)
-val_data_loader = DataLoader(ValData(val_data_dir), batch_size=val_batch_size, shuffle=False, num_workers=24)
+train_data_loader = DataLoader(TrainData(crop_size, train_data_dir), batch_size=train_batch_size, shuffle=True, num_workers=0)
+val_data_loader = DataLoader(ValData(val_data_dir), batch_size=val_batch_size, shuffle=False, num_workers=0)
 
 
 # --- Previous PSNR and SSIM in testing --- #

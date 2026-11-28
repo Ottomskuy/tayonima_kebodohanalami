@@ -1,0 +1,6 @@
+NH-HAZE/
+data/train/nh_haze/
+data/test/nh_haze/
+nh_haze_results/
+nh_haze_results_baseline/
+__pycache__/
